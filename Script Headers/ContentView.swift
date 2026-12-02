@@ -9,7 +9,7 @@ struct ContentView: View {
         NavigationSplitView {
             List(selection: $library.selection) {
                 if !library.documents.isEmpty {
-                    Section("Open Scripts") {
+                    Section {
                         ForEach(library.documents) { document in
                             DocumentRow(document: document, isSelected: library.selection == document.id) {
                                 library.close(document.id)
@@ -19,6 +19,11 @@ struct ContentView: View {
                                     Button("Close") { library.close(document.id) }
                                 }
                         }
+                    } header: {
+                        Text("OPEN SCRIPTS")
+                            .font(.system(size: 11, weight: .semibold))
+                            .tracking(0.6)
+                            .foregroundStyle(Theme.sidebarHeading)
                     }
                 }
             }
@@ -51,14 +56,14 @@ struct ContentView: View {
                     SidebarFooter()
                 }
                 .buttonStyle(.bordered)
-                // White keeps the buttons legible on the blue gradient.
+                // White keeps the buttons legible on the navy sidebar.
                 .tint(.white)
-                .foregroundStyle(.white)
+                .foregroundStyle(Theme.sidebarText)
                 .controlSize(.large)
                 .padding(.horizontal, 12)
             }
             .background { SidebarBackground().ignoresSafeArea() }
-            // Dark scheme keeps labels, symbols and selection legible on the gradient.
+            // Dark scheme keeps labels, symbols and selection legible on the navy sidebar.
             .environment(\.colorScheme, .dark)
         } detail: {
             if let document = library.selected {
@@ -74,10 +79,13 @@ struct ContentView: View {
                 } actions: {
                     HStack {
                         Button("Open Scripts…") { library.isImporting = true }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.panelPrimary)
                         Button("Load from Jamf Pro…") { library.isBrowsingJamf = true }
+                            .buttonStyle(.panel)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.content)
                 .navigationTitle("Script Scribe")
             }
         }
@@ -112,7 +120,7 @@ struct ContentView: View {
             Text(library.errorMessage ?? "")
         }
         // A fixed tint stops the system accent colour showing on standard controls.
-        .tint(.blue)
+        .tint(Theme.primary)
     }
 }
 
@@ -145,10 +153,18 @@ private struct DocumentRow: View {
         Label {
             VStack(alignment: .leading, spacing: 2) {
                 Text(document.fileName)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Theme.sidebarText)
                     .lineLimit(1)
-                Text("\(document.kind.rawValue) · v\(document.isUpToDate ? document.savedVersion ?? document.version : document.version)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text("\(document.kind.rawValue) · v\(document.isUpToDate ? document.savedVersion ?? document.version : document.version)")
+                    // Shows at a glance which scripts are having their changes marked.
+                    if document.marksChanges {
+                        Text("· \(document.changes.count) changes")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(Theme.sidebarDimText)
             }
         } icon: {
             Image(systemName: document.lastSaved != nil ? "checkmark.circle.fill"
@@ -157,18 +173,10 @@ private struct DocumentRow: View {
     }
 }
 
-/// Blue to indigo gradient behind the sidebar, matching the other apps in the library.
+/// The navy sidebar from the app theme (Version Report colour scheme), shared by Russell's other apps.
 struct SidebarBackground: View {
     var body: some View {
-        LinearGradient(
-            colors: [
-                Color(red: 0.36, green: 0.66, blue: 0.98),
-                Color(red: 0.16, green: 0.40, blue: 0.86),
-                Color(red: 0.24, green: 0.18, blue: 0.62)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+        Theme.sidebar
     }
 }
 
@@ -206,7 +214,7 @@ struct SidebarFooter: View {
     var body: some View {
         Text(version)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(.white.opacity(0.8))
+            .foregroundStyle(Theme.sidebarDimText)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
     }

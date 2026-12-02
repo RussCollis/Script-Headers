@@ -33,23 +33,36 @@ struct DocumentView: View {
     }
 
     var body: some View {
-        HSplitView {
-            HeaderForm(document: document)
-                .frame(minWidth: 400, idealWidth: 460, maxWidth: showsPreview ? 620 : .infinity)
-            if showsPreview {
-                PreviewPane(document: document)
-                    .frame(minWidth: 480)
+        VStack(spacing: 0) {
+            DocumentSummaryBar(document: document)
+                .fixedSize(horizontal: false, vertical: true)
+            Divider().overlay(Theme.border)
+            HSplitView {
+                HeaderForm(document: document) { saveError = $0 }
+                    .frame(minWidth: 400, idealWidth: 460, maxWidth: showsPreview ? 620 : .infinity)
+                if showsPreview {
+                    PreviewPane(document: document)
+                        .frame(minWidth: 480, maxHeight: .infinity, alignment: .top)
+                }
             }
+            // The split view takes all the height left under the summary bar, so the preview
+            // starts right under it instead of being centred and cut off.
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .layoutPriority(1)
         }
+        .background(Theme.content)
         .navigationTitle(document.fileName)
         .navigationSubtitle(document.versionSummary)
         .toolbar { toolbar }
         .overlay(alignment: .bottom) {
             if let toast {
                 Label(toast, systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(Theme.green)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
+                    .background(Theme.panel, in: Capsule())
+                    .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 1))
+                    .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
                     .padding(.bottom, 20)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -153,6 +166,21 @@ struct DocumentView: View {
             .disabled(document.isWritingReadme)
             .help(ReadmeWriter.unavailableReason
                   ?? "Use Apple Intelligence to explain how the script works in the README (overview, steps and notes)")
+
+            Button {
+                if document.marksChanges {
+                    document.stopComparing()
+                } else if let error = PreviousVersion.pickFile(for: document) {
+                    saveError = error
+                }
+            } label: {
+                Label(document.marksChanges ? "Stop Marking Changes" : "Mark Changes…",
+                      systemImage: document.marksChanges ? "flag.slash" : "flag")
+            }
+            .keyboardShortcut("k", modifiers: [.command, .shift])
+            .help(document.marksChanges
+                  ? "Stop marking the changes since \(document.previousName ?? "the previous version")"
+                  : "Compare with the version before your changes and mark every change with # >>> vX.Y")
 
             Toggle(isOn: $showsPreview) {
                 Label("Preview", systemImage: "sidebar.right")
@@ -273,20 +301,25 @@ struct DocumentView: View {
 /// The settings and fields that make up the header.
 private struct HeaderForm: View {
     @Bindable var document: HeaderDocument
+    /// Shows an error, e.g. when the previous version can't be read.
+    let onError: (String) -> Void
 
     var body: some View {
         Form {
             if !document.checks.isEmpty {
                 Section {
                     ForEach(document.checks, id: \.self) { check in
-                        Label(check, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
+                        Label(check, systemImage: "exclamationmark.triangle.fill")
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(Theme.orange)
                             .font(.callout)
                     }
                 } header: {
                     Text("Check These")
                 }
             }
+
+            ChangeMarkersSection(document: document, onError: onError)
 
             if document.hasHouseHeader {
                 Section {
@@ -346,7 +379,7 @@ private struct HeaderForm: View {
                 LabeledContent("Version") {
                     Text("\(document.existingVersion ?? "\(HeaderDocument.assumedVersion) (assumed)") → \(document.version)")
                 }
-                if document.hasHouseHeader {
+                if document.hasHouseHeader || document.marksChanges {
                     TextField("Change Log", text: $document.changeNote, prompt: Text("What changed"), axis: .vertical)
                         .lineLimit(1...3)
                 } else {
@@ -357,7 +390,9 @@ private struct HeaderForm: View {
             } header: {
                 Text("Version")
             } footer: {
-                Text(document.bump.help)
+                Text(document.marksChanges
+                     ? "\(document.bump.help). Code changes are usually Minor (v1.0 → v1.1); the markers use v\(document.markerVersion)."
+                     : document.bump.help)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -407,6 +442,8 @@ private struct HeaderForm: View {
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(.hidden)
+        .background(Theme.content)
     }
 }
 
@@ -509,7 +546,9 @@ private struct PreviewPane: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 340)
+                .labelsHidden()
+                // Without this, the segmented picker grows to fill the pane and pushes the code down.
+                .fixedSize()
 
                 Spacer()
 
@@ -517,13 +556,14 @@ private struct PreviewPane: View {
                     Text("\(document.rendered.components(separatedBy: "\n").count) script lines · \(document.readme.components(separatedBy: "\n").count) readme lines")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(Theme.panelBar)
 
-            Divider()
+            Divider().overlay(Theme.border)
 
             switch selectedTab {
             case .sideBySide:
@@ -535,6 +575,7 @@ private struct PreviewPane: View {
                         text: document.rendered,
                         headerLineCount: document.headerLineCount,
                         commentLines: document.output.commentLines,
+                        markerLines: document.output.markerLines,
                         onCopy: {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(document.rendered, forType: .string)
@@ -564,6 +605,7 @@ private struct PreviewPane: View {
                     text: document.rendered,
                     headerLineCount: document.headerLineCount,
                     commentLines: document.output.commentLines,
+                    markerLines: document.output.markerLines,
                     onCopy: {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(document.rendered, forType: .string)
@@ -604,6 +646,7 @@ private struct PreviewPane: View {
                         text: document.rendered,
                         headerLineCount: document.headerLineCount,
                         commentLines: document.output.commentLines,
+                        markerLines: document.output.markerLines,
                         onCopy: {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(document.rendered, forType: .string)
@@ -624,6 +667,8 @@ private struct CodeWindowView: View {
     let text: String
     var headerLineCount: Int = 0
     var commentLines: Set<Int> = []
+    /// Lines carrying this version's change markers, shown in purple.
+    var markerLines: Set<Int> = []
     var isMarkdown: Bool = false
     var onCopy: (() -> Void)? = nil
 
@@ -663,18 +708,23 @@ private struct CodeWindowView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(Color(nsColor: .windowBackgroundColor).opacity(0.8))
+            .background(Theme.panelBar)
 
-            Divider()
+            Divider().overlay(Theme.border)
 
             NumberedCodeView(
                 text: text,
                 headerLineCount: headerLineCount,
                 commentLines: commentLines,
+                markerLines: markerLines,
                 isMarkdown: isMarkdown
             )
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Theme.panel)
+        // Each window is a bordered panel, as in the app theme.
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Theme.border, lineWidth: 1))
+        .padding(6)
     }
 }
 
@@ -683,6 +733,7 @@ private struct NumberedCodeView: View {
     let text: String
     var headerLineCount: Int = 0
     var commentLines: Set<Int> = []
+    var markerLines: Set<Int> = []
     var isMarkdown: Bool = false
 
     private static let monoFont: Font = .system(size: 11.5, weight: .regular, design: .monospaced)
@@ -742,7 +793,7 @@ private struct NumberedCodeView: View {
                 }
             }
         }
-        .background(Color(nsColor: .textBackgroundColor))
+        .background(Theme.panel)
     }
 
     /// Splits the lines into `chunkSize` blocks, styling each with its global line indices so
@@ -764,7 +815,11 @@ private struct NumberedCodeView: View {
         for (offset, line) in lines.enumerated() {
             let index = startIndex + offset
             var str = AttributedString(line)
-            if index < headerLineCount {
+            if markerLines.contains(index) {
+                // Change markers stand out from the header (blue) and added comments (green).
+                str.foregroundColor = .systemPurple
+                str.inlinePresentationIntent = .stronglyEmphasized
+            } else if index < headerLineCount {
                 str.foregroundColor = .systemBlue
             } else if commentLines.contains(index) {
                 str.foregroundColor = .systemGreen

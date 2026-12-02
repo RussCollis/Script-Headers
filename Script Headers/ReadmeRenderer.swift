@@ -13,8 +13,21 @@ enum ReadmeRenderer {
             jamfURL: document.jamfWebURL,
             dataType: document.kind == .extensionAttribute ? document.dataType.rawValue : nil,
             minimumOS: document.minimumOS,
-            insights: document.readmeInsights
+            insights: document.readmeInsights,
+            whatChanged: document.whatChanged
         )
+    }
+
+    /// This version's change markers, for the "What changed" section (the `script-change-markers` skill).
+    struct WhatChanged {
+        /// The version in the markers, e.g. "1.1".
+        var version: String
+        /// The markers as they're found in the saved script, with their line numbers.
+        var markers: [ScriptChangeMarkers.Found]
+        /// The command that lists them, e.g. `grep -n '>>> v1.1 ' install_chrome.sh`.
+        var grepCommand: String
+        /// Older versions whose markers are still in the script, e.g. [("1.0.1", 3)].
+        var earlier: [(version: String, count: Int)]
     }
 
     /// Backwards-compatible overload for standalone headers without a document.
@@ -42,7 +55,8 @@ enum ReadmeRenderer {
         jamfURL: URL?,
         dataType: String?,
         minimumOS: String,
-        insights: ReadmeInsights? = nil
+        insights: ReadmeInsights? = nil,
+        whatChanged: WhatChanged? = nil
     ) -> String {
         var lines: [String] = []
 
@@ -265,7 +279,32 @@ enum ReadmeRenderer {
             lines += table(["Code", "Meaning"], header.exitCodes.map { ["`\($0.key)`", $0.value] })
         }
 
-        // 8. ## Change Log (if any)
+        // 8. ## What changed in vX.Y: one row per change marker, then the grep command that lists them.
+        if let whatChanged {
+            lines.append("")
+            lines.append("## What changed in v\(whatChanged.version)")
+            lines.append("")
+            if whatChanged.markers.isEmpty {
+                lines.append("No code changes were found since the previous version.")
+            } else {
+                lines += table(["Line", "Change", "What changed"], whatChanged.markers.map { marker in
+                    ["\(marker.line)", marker.kind, marker.note.isEmpty ? "No reason given" : marker.note]
+                })
+                lines.append("")
+                lines.append("List them in the script:")
+                lines.append("")
+                lines.append("```bash")
+                lines.append(whatChanged.grepCommand)
+                lines.append("```")
+            }
+            if !whatChanged.earlier.isEmpty {
+                lines.append("")
+                lines.append("Earlier changes are still marked too: "
+                    + whatChanged.earlier.map { "v\($0.version) (\($0.count))" }.joined(separator: ", ") + ".")
+            }
+        }
+
+        // 9. ## Change Log (if any)
         if !header.changeLog.isEmpty {
             lines.append("")
             lines.append("## Change Log")

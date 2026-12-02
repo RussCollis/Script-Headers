@@ -494,13 +494,18 @@ private struct RuleSet {
 
 /// Keeps track of whether the scanner is inside a heredoc, block comment, multi-line string or
 /// line continuation, so comment lines are never inserted into data or mid-command.
-private struct CodeScanner {
+/// Also used by `ScriptChangeMarkers` to find where a change marker can safely go.
+struct CodeScanner {
     let language: ScriptLanguage
     private(set) var isAtStatementStart = true
     private var inHeredocDelimiter: String?
     private var inBlockComment = false
     private var inMultilineStringDelimiter: String?
     private var inContinuation = false
+
+    /// True inside a heredoc, block comment or multi-line string, where every line is data rather
+    /// than code (as opposed to a continued command, whose lines are still code).
+    var isInData: Bool { inHeredocDelimiter != nil || inBlockComment || inMultilineStringDelimiter != nil }
 
     init(language: ScriptLanguage) { self.language = language }
 

@@ -124,6 +124,7 @@ final class HeaderDocument: Identifiable {
         parsed = HeaderParser.parse(split)
         analysis = ScriptAnalyzer.analyse(split.body, language: language)
         seed()
+        if let previousText { findChanges(since: previousText) }
     }
 
     /// Fills the editable values: code first, with useful details folded in from any existing header.
@@ -209,7 +210,7 @@ final class HeaderDocument: Identifiable {
     /// Adding or updating the header is a change, so the version is bumped. Just Comments leaves the
     /// header alone, so the version stays as it is.
     var version: String {
-        mode.includesHeader ? bump.apply(to: existingVersion ?? Self.assumedVersion) : existingVersion ?? ""
+        mode.includesHeader || marksChanges ? bump.apply(to: existingVersion ?? Self.assumedVersion) : existingVersion ?? ""
     }
 
     /// The Change Log: earlier entries plus one for this change.
@@ -220,7 +221,7 @@ final class HeaderDocument: Identifiable {
             if entry.author.isEmpty { entry.author = parsed.fields[.author].map(\.trimmed).flatMap { $0.isEmpty ? nil : $0 } ?? Self.unknownAuthor }
             return entry
         }
-        let note = hasHouseHeader ? changeNote.trimmed : addedNote
+        let note = hasHouseHeader || marksChanges ? changeNote.trimmed : addedNote
         entries.append(ChangeLogEntry(version: version, date: HeaderDate.today, author: updatedBy.trimmed, note: note))
         return entries
     }
@@ -284,7 +285,7 @@ final class HeaderDocument: Identifiable {
                      results: kind == .extensionAttribute ? analysis.results : [],
                      disclaimer: includeDisclaimer ? disclaimerText.trimmed : "",
                      changeLog: changeLog,
-                     extraFields: parsed.extraFields, notes: parsed.notes,
+                     extraFields: parsed.extraFields, notes: headerNotes,
                      customSections: parsed.customSections)
     }
 
@@ -295,26 +296,35 @@ final class HeaderDocument: Identifiable {
         var headerLineCount: Int
         /// Indexes of the comment lines added above the code.
         var commentLines: Set<Int>
+        /// Indexes of the lines carrying this version's change markers.
+        var markerLines: Set<Int> = []
     }
 
     var output: Output {
         let exitMeanings = Dictionary(exitCodes.map { ($0.key.trimmed, $0.value) }, uniquingKeysWith: { first, _ in first })
+        // With a previous version to compare against, the code below the header carries the change markers.
+        let split = workingSplit
+        var result: Output
         switch mode {
         case .header:
-            return Output(text: HeaderRenderer.apply(header, to: split, language: language),
-                          headerLineCount: headerLineCount, commentLines: [])
+            result = Output(text: HeaderRenderer.apply(header, to: split, language: language),
+                            headerLineCount: headerLineCount, commentLines: [])
         case .comments:
             // The original text, header and all, with comment lines added above the code.
             let text = originalText.replacingOccurrences(of: "\r\n", with: "\n")
-            let result = ScriptCommenter.comment(text, language: language, exitMeanings: exitMeanings)
-            return Output(text: result.text, headerLineCount: 0, commentLines: result.addedLines)
+            let commented = ScriptCommenter.comment(text, language: language, exitMeanings: exitMeanings)
+            result = Output(text: commented.text, headerLineCount: 0, commentLines: commented.addedLines)
         case .both:
             let headerLines = headerLineCount
-            let result = ScriptCommenter.comment(HeaderRenderer.apply(header, to: split, language: language),
-                                                 language: language, exitMeanings: exitMeanings,
-                                                 protectedLines: headerLines)
-            return Output(text: result.text, headerLineCount: headerLines, commentLines: result.addedLines)
+            let commented = ScriptCommenter.comment(HeaderRenderer.apply(header, to: split, language: language),
+                                                    language: language, exitMeanings: exitMeanings,
+                                                    protectedLines: headerLines)
+            result = Output(text: commented.text, headerLineCount: headerLines, commentLines: commented.addedLines)
         }
+        if marksChanges {
+            result.markerLines = ScriptChangeMarkers.markedLines(in: result.text, version: markerVersion, language: language)
+        }
+        return result
     }
 
     var rendered: String { output.text }
@@ -325,7 +335,20 @@ final class HeaderDocument: Identifiable {
     /// header or comment rule that misreads a script can never cut code off.
     func verifiedText() throws -> String {
         let output = self.output
-        try ScriptIntegrity.verify(original: originalText, updated: output.text, language: language,
+        var original = originalText
+        if let marked {
+            // The skill's checks: taking the markers out gives back the code exactly, one marker per
+            // change, and the shell still accepts the script.
+            try ScriptChangeMarkers.verify(original: split.body, marked: marked, version: markerVersion, language: language)
+            original = try originalWithMarkers(marked)
+            if let error = ScriptChangeMarkers.syntaxError(in: output.text, language: language),
+               ScriptChangeMarkers.syntaxError(in: originalText, language: language) == nil {
+                throw ScriptIntegrity.Failure(message: "The marked script fails the syntax check:\n\(error)")
+            }
+        }
+        // The markers are part of the code now (on the end of lines), so the code is checked against
+        // the original with them added.
+        try ScriptIntegrity.verify(original: original, updated: output.text, language: language,
                                    addedLines: mode == .comments ? output.commentLines : nil)
         return output.text
     }
@@ -337,7 +360,11 @@ final class HeaderDocument: Identifiable {
 
     /// What Save does, in words for the confirmation.
     var saveSummary: String {
-        switch mode {
+        if marksChanges {
+            return "The file is overwritten with version \(version), with \(changeCount) change marker(s) for v\(markerVersion). "
+                + "Markers are comments, so what the code does isn't changed."
+        }
+        return switch mode {
         case .header: "The file is overwritten with version \(version). The code below the header isn't changed."
         case .comments: "Comment lines are added above the code. The header and every line of code are left as they are."
         case .both: "The file is overwritten with version \(version), with comment lines added above the code. No line of code is changed."
@@ -446,6 +473,7 @@ final class HeaderDocument: Identifiable {
         if split.shebang == nil, language.isShell {
             items.append("There's no shebang, so Jamf Pro runs this with /bin/sh. Script Scribe won't add one.")
         }
+        items += changeMarkerChecks
         items += privacyWarnings
         return items
     }
@@ -511,8 +539,12 @@ final class HeaderDocument: Identifiable {
         // Keep the Jamf Pro settings, which aren't stored in the file.
         let settings = (kind, trigger, customEvent, frequency, dataType, bump)
         rebuildsExistingHeader = UserDefaults.standard.bool(forKey: Self.rebuildKey)
+        // The marked changes are now part of the file, so the next change is counted from here.
+        let wasMarking = marksChanges
+        clearPrevious()
         load(text)
         (kind, trigger, customEvent, frequency, dataType, bump) = settings
+        if wasMarking { bump = .patch }
         lastSaved = .now
         savedVersion = parsed.version
         renderedAfterSave = rendered
@@ -531,5 +563,155 @@ final class HeaderDocument: Identifiable {
         // Copies saved with Save As get the usual 755.
         let permissions = makeExecutable ? 0o755 : existing?.intValue ?? 0o755
         try? manager.setAttributes([.posixPermissions: NSNumber(value: permissions)], ofItemAtPath: url.path)
+    }
+
+    // MARK: - Change markers
+
+    /// The previous version of the script picked with Compare With Previous Version, if any. While
+    /// it's set, every change since then is marked in the code (the `script-change-markers` skill).
+    private(set) var previousText: String?
+    /// Where the previous version came from, for the window ("install_chrome v1.0.sh").
+    private(set) var previousName: String?
+    /// What changed since the previous version; each change's kind and note can be edited.
+    var changes: [ScriptChangeMarkers.Change] = []
+
+    /// True while changes since a previous version are being marked.
+    var marksChanges: Bool { previousText != nil }
+
+    /// Starts marking the changes since `text`, the previous version of this script.
+    func compare(withPrevious text: String, name: String) {
+        previousName = name
+        findChanges(since: text)
+        // Code changes are a new minor version (v1.0 → v1.1), and the header must be written to
+        // carry the Change Key and the Change Log entry.
+        if bump == .patch { bump = .minor }
+        if mode == .comments { mode = .header }
+        changeNote = suggestedChangeNote
+    }
+
+    /// Stops marking changes; the script goes back to a header-only update.
+    func stopComparing() {
+        clearPrevious()
+        if bump == .minor { bump = .patch }
+        changeNote = Self.updateNote(for: mode)
+    }
+
+    private func clearPrevious() {
+        previousText = nil
+        previousName = nil
+        changes = []
+    }
+
+    /// Compares the code below the two headers, so a header change alone isn't marked.
+    private func findChanges(since text: String) {
+        let previous = text.replacingOccurrences(of: "\r\n", with: "\n")
+        previousText = previous
+        let previousSplit = ScriptSplit(text: previous, language: language)
+        changes = ScriptChangeMarkers.changes(from: previousSplit.body, to: split.body, language: language)
+    }
+
+    /// The version written in the markers: `1.1` for 1.1.0, as in the skill, otherwise the full version.
+    var markerVersion: String {
+        let parts = version.split(separator: ".")
+        if parts.count == 3, parts[2] == "0" { return parts.prefix(2).joined(separator: ".") }
+        return version
+    }
+
+    /// Changes that will be marked (all of them unless a change sits where no comment can go).
+    var changeCount: Int { changes.count - (marked?.skipped.count ?? 0) }
+
+    /// `grep -n '>>> v1.1 ' install_chrome.sh` — lists this version's markers.
+    var grepCommand: String { "grep -n '>>> v\(markerVersion) ' \(fileName)" }
+
+    /// "2 NEW, 1 CHANGED" — the changes counted by kind.
+    var changeTally: String {
+        ScriptChangeMarkers.Kind.allCases.compactMap { kind in
+            let count = changes.filter { $0.kind == kind }.count
+            return count == 0 ? nil : "\(count) \(kind.rawValue)"
+        }.joined(separator: ", ")
+    }
+
+    /// The Change Log note suggested for marked changes.
+    var suggestedChangeNote: String {
+        // No quotes or grep here: the Change Log table wraps on spaces, and the Change Key says how to list them.
+        changes.isEmpty ? "No code changes found" : "Marked v\(markerVersion): \(changeTally)"
+    }
+
+    /// The body with this version's markers added; nil when nothing is being compared.
+    var marked: ScriptChangeMarkers.Marked? {
+        guard marksChanges else { return nil }
+        return ScriptChangeMarkers.apply(changes, to: split.body, version: markerVersion, language: language)
+    }
+
+    /// `split` with the marked body, used to build the output.
+    private var workingSplit: ScriptSplit {
+        guard let marked else { return split }
+        var working = split
+        working.body = marked.text
+        return working
+    }
+
+    /// The original text with the marked body in place of its body, for the integrity check.
+    private func originalWithMarkers(_ marked: ScriptChangeMarkers.Marked) throws -> String {
+        let text = originalText.replacingOccurrences(of: "\r\n", with: "\n")
+        guard text.hasSuffix(split.body) else {
+            throw ScriptIntegrity.Failure(message: "The code below the header couldn't be found to check the change markers.")
+        }
+        return String(text.dropLast(split.body.count)) + marked.text
+    }
+
+    /// The Change Key lines written into the header once a script has markers.
+    static func changeKey(for language: ScriptLanguage) -> [String] {
+        let marker = ScriptChangeMarkers.commentMarker(for: language)
+        return [
+            "** Change Key: \"\(marker) >>> vX.Y KIND\" marks a line or block changed in vX.Y **",
+            "** KIND: NEW, CHANGED, FIXED, REMOVED or RE-ENABLED **",
+            "** List one version: grep -n '>>> vX.Y ' <script> **",
+        ]
+    }
+
+    /// The header's notes, with the Change Key at the end whenever the script has (or gets) markers.
+    /// An existing Change Key is moved rather than repeated.
+    private var headerNotes: [String] {
+        let key = Self.changeKey(for: language)
+        let prefixes = key.compactMap { $0.components(separatedBy: ":").first }
+        var notes = parsed.notes.filter { note in !prefixes.contains { note.trimmed.hasPrefix($0) } }
+        if marksChanges || !earlierMarkers.isEmpty { notes += key }
+        return notes
+    }
+
+    /// Markers already in the script from earlier versions, oldest first. They're always kept.
+    var earlierMarkers: [(version: String, count: Int)] {
+        ScriptChangeMarkers.markerVersions(in: split.body, language: language)
+    }
+
+    /// The README's "What changed" section, read back from the script as it will be saved so the line
+    /// numbers match `grep -n`.
+    var whatChanged: ReadmeRenderer.WhatChanged? {
+        guard marksChanges else { return nil }
+        let markers = ScriptChangeMarkers.markers(in: rendered, version: markerVersion, language: language)
+        let earlier = earlierMarkers.filter { $0.version != markerVersion }
+        return ReadmeRenderer.WhatChanged(version: markerVersion, markers: markers, grepCommand: grepCommand,
+                                          earlier: earlier)
+    }
+
+    /// Things to check before saving marked changes.
+    private var changeMarkerChecks: [String] {
+        guard marksChanges else { return [] }
+        var items: [String] = []
+        if changes.isEmpty {
+            items.append("No code changes were found since \(previousName ?? "the previous version").")
+        }
+        if let skipped = marked?.skipped, !skipped.isEmpty {
+            items.append("\(skipped.count) change(s) sit where a comment would change the script, so they aren't marked.")
+        }
+        let unexplained = changes.filter { $0.note.trimmed.isEmpty }.count
+        if unexplained > 0 { items.append("Say why for \(unexplained) change(s), so each marker explains itself.") }
+        // Markers for this version or later already in the script mean the previous version picked is too old.
+        if let newest = earlierMarkers.last?.version,
+           VersionBump.compare(newest, markerVersion) != .orderedAscending {
+            items.append("The script already has v\(newest) markers. Pick the version saved after them, or change the version.")
+        }
+        return items
     }
 }
